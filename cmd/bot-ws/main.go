@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"os/signal"
@@ -24,6 +25,7 @@ var (
 	outputFormat = flag.String("format", "text", "Output format: text, json, csv")
 	verbose      = flag.Bool("verbose", true, "Enable verbose output")
 	showUpdates  = flag.Bool("show-updates", false, "Show all price updates (very verbose)")
+	logFile      = flag.String("log-file", "", "Path to append bot output (status and opportunities)")
 )
 
 func main() {
@@ -61,6 +63,22 @@ func main() {
 		cancel()
 	}()
 
+	// Prepare output writer (stdout or tee to file)
+	var output io.Writer = os.Stdout
+	var logCloser io.Closer
+	if *logFile != "" {
+		f, err := os.OpenFile(*logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error opening log file %s: %v\n", *logFile, err)
+			os.Exit(1)
+		}
+		logCloser = f
+		output = io.MultiWriter(os.Stdout, f)
+	}
+	if logCloser != nil {
+		defer logCloser.Close()
+	}
+
 	// Create reporter
 	format := reporter.FormatText
 	switch *outputFormat {
@@ -69,7 +87,7 @@ func main() {
 	case "csv":
 		format = reporter.FormatCSV
 	}
-	rep := reporter.NewReporter(os.Stdout, format, cfg.Verbose)
+	rep := reporter.NewReporter(output, format, cfg.Verbose)
 
 	// Create WebSocket aggregator
 	aggConfig := &websocket.AggregatorConfig{
@@ -216,7 +234,7 @@ func main() {
 			return
 
 		case <-statusTicker.C:
-			printStatus(aggregator, rep)
+			printStatus(output, aggregator, rep)
 		}
 	}
 }
@@ -320,30 +338,30 @@ func getPairs(cfg *config.Config) []string {
 }
 
 // printStatus prints current status.
-func printStatus(agg *websocket.PriceAggregator, rep *reporter.Reporter) {
+func printStatus(w io.Writer, agg *websocket.PriceAggregator, rep *reporter.Reporter) {
 	stats := rep.GetStats()
 
-	fmt.Println()
-	fmt.Println(strings.Repeat("-", 60))
-	fmt.Printf("[%s] Status Update\n", time.Now().Format("15:04:05"))
-	fmt.Printf("  Uptime: %s\n", time.Since(stats.StartTime).Round(time.Second))
-	fmt.Printf("  Opportunities found: %d (profitable: %d)\n",
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, strings.Repeat("-", 60))
+	fmt.Fprintf(w, "[%s] Status Update\n", time.Now().Format("15:04:05"))
+	fmt.Fprintf(w, "  Uptime: %s\n", time.Since(stats.StartTime).Round(time.Second))
+	fmt.Fprintf(w, "  Opportunities found: %d (profitable: %d)\n",
 		stats.OpportunitiesFound, stats.ProfitableOpportunities)
 
 	// Connection status
 	status := agg.GetConnectionStatus()
-	fmt.Print("  Connections: ")
+	fmt.Fprint(w, "  Connections: ")
 	parts := make([]string, 0, len(status))
 	for name, state := range status {
 		parts = append(parts, fmt.Sprintf("%s=%s", name, state))
 	}
-	fmt.Println(strings.Join(parts, ", "))
+	fmt.Fprintln(w, strings.Join(parts, ", "))
 
 	// Latest prices summary
 	prices := agg.GetLatestPrices()
 	galaUSDC := findReferencePrice(prices, "GALA/USDC")
 	if len(prices) > 0 {
-		fmt.Println("  Latest prices:")
+		fmt.Fprintln(w, "  Latest prices:")
 		for pair, exchanges := range prices {
 			var usdEquivalent *big.Float
 			if strings.HasSuffix(pair, "/GALA") && galaUSDC != nil {
@@ -355,7 +373,7 @@ func printStatus(agg *websocket.PriceAggregator, rep *reporter.Reporter) {
 				}
 			}
 
-			fmt.Printf("    %s: ", pair)
+			fmt.Fprintf(w, "    %s: ", pair)
 			priceParts := make([]string, 0, len(exchanges))
 			for ex, update := range exchanges {
 				age := time.Since(update.Timestamp).Round(time.Millisecond)
@@ -366,12 +384,12 @@ func printStatus(agg *websocket.PriceAggregator, rep *reporter.Reporter) {
 			if usdEquivalent != nil {
 				line = fmt.Sprintf("%s [~$%s]", line, usdEquivalent.Text('f', 6))
 			}
-			fmt.Println(line)
+			fmt.Fprintln(w, line)
 		}
 	}
 
-	fmt.Println(strings.Repeat("-", 60))
-	fmt.Println()
+	fmt.Fprintln(w, strings.Repeat("-", 60))
+	fmt.Fprintln(w)
 }
 
 func findReferencePrice(prices map[string]map[string]*websocket.PriceUpdate, pair string) *big.Float {
